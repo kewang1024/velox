@@ -137,6 +137,10 @@ class StreamIndex {
   virtual std::optional<ChunkStatValue> chunkMaxValue(
       uint32_t chunkIndex) const;
 
+  /// Returns true when the chunk at the absolute position stores bounds.
+  /// Unlike chunkBounds(), does not read them.
+  virtual bool hasChunkBounds(uint32_t chunkIndex) const;
+
   /// Returns the order of this stream's chunk bounds that the writer recorded,
   /// or std::nullopt when the file does not record it.
   virtual std::optional<BoundaryOrder> boundaryOrder() const;
