@@ -214,6 +214,10 @@ StreamIndex::chunkBounds(uint32_t chunkIndex) const {
   return std::make_pair(std::move(*min), std::move(*max));
 }
 
+std::optional<BoundaryOrder> StreamIndex::boundaryOrder() const {
+  return std::nullopt;
+}
+
 ChunkLocation ChunkStatsGroupV1::StreamIndex::lookupChunk(
     uint32_t rowId) const {
   const auto* root = asFlatBuffersRoot<serialization::StripeChunkStats>(
@@ -444,6 +448,8 @@ bool verifyChunkStatsV2Structure(std::string_view content) {
       verifier.VerifyVector(root->chunk_max_values()) &&
       table->VerifyOffset(verifier, Root::VT_CHUNK_MIN_MAX_PRESENT) &&
       verifier.VerifyTable(root->chunk_min_max_present()) &&
+      table->VerifyOffset(verifier, Root::VT_STREAM_BOUNDARY_ORDERS) &&
+      verifier.VerifyVector(root->stream_boundary_orders()) &&
       verifier.EndTable();
 }
 
@@ -547,12 +553,14 @@ class ChunkStatsGroupV2::StreamIndex final : public index::StreamIndex {
       uint32_t streamId,
       uint32_t startOffset,
       uint32_t endOffset,
-      uint32_t streamSize)
+      uint32_t streamSize,
+      std::optional<index::BoundaryOrder> boundaryOrder)
       : index::StreamIndex{streamId},
         owner_{std::move(owner)},
         startOffset_{startOffset},
         endOffset_{endOffset},
-        streamSize_{streamSize} {
+        streamSize_{streamSize},
+        boundaryOrder_{boundaryOrder} {
     NIMBLE_CHECK_NOT_NULL(owner_);
     NIMBLE_CHECK_LE(startOffset_, endOffset_);
     NIMBLE_CHECK_LE(endOffset_, owner_->chunkRows_->rowCount());
@@ -572,6 +580,10 @@ class ChunkStatsGroupV2::StreamIndex final : public index::StreamIndex {
   std::optional<ChunkStatValue> chunkMaxValue(
       uint32_t chunkIndex) const override;
 
+  std::optional<index::BoundaryOrder> boundaryOrder() const override {
+    return boundaryOrder_;
+  }
+
  private:
   // Converts an absolute chunk index to this stream's bounds index.
   uint32_t streamChunkIndex(uint32_t chunkIndex) const;
@@ -583,6 +595,9 @@ class ChunkStatsGroupV2::StreamIndex final : public index::StreamIndex {
   const uint32_t endOffset_;
   // Supplies the end offset of the last chunk.
   const uint32_t streamSize_;
+  // Order of this stream's chunk bounds in its stripe, when the file records
+  // it.
+  const std::optional<index::BoundaryOrder> boundaryOrder_;
 };
 
 std::shared_ptr<ChunkStatsGroupV2> ChunkStatsGroupV2::create(
@@ -616,6 +631,14 @@ std::shared_ptr<ChunkStatsGroupV2> ChunkStatsGroupV2::create(
       "({} vs. {}).",
       streamChunkCounts->size(),
       expectedStreamChunkCountSize);
+  if (const auto* boundaryOrders = root->stream_boundary_orders();
+      boundaryOrders != nullptr) {
+    NIMBLE_CHECK_FILE_EQ(
+        boundaryOrders->size(),
+        expectedStreamChunkCountSize,
+        "V2 stream boundary order count does not match stream and stripe "
+        "counts.");
+  }
 
   std::vector<uint32_t> streamChunkCountValues(
       streamChunkCounts->begin(), streamChunkCounts->end());
@@ -710,6 +733,30 @@ ChunkStatsGroupV2::ChunkStatsGroupV2(
   NIMBLE_CHECK_NOT_NULL(chunkNullCounts_);
 }
 
+namespace {
+
+// Returns the order the writer recorded for the (stream, stripe) at
+// 'chunkCountIndex' of stream_chunk_counts, or std::nullopt when the file
+// records no orders. Reads an order this reader does not know as unordered.
+std::optional<index::BoundaryOrder> recordedBoundaryOrder(
+    const serialization::StripeChunkStatsV2& root,
+    uint32_t chunkCountIndex) {
+  const auto* boundaryOrders = root.stream_boundary_orders();
+  if (boundaryOrders == nullptr) {
+    return std::nullopt;
+  }
+  switch (boundaryOrders->Get(chunkCountIndex)) {
+    case serialization::BoundaryOrder_Ascending:
+      return index::BoundaryOrder::kAscending;
+    case serialization::BoundaryOrder_Descending:
+      return index::BoundaryOrder::kDescending;
+    default:
+      return index::BoundaryOrder::kUnordered;
+  }
+}
+
+} // namespace
+
 std::shared_ptr<index::StreamIndex> ChunkStatsGroupV2::createStreamIndex(
     uint32_t stripe,
     uint32_t streamId,
@@ -745,7 +792,8 @@ std::shared_ptr<index::StreamIndex> ChunkStatsGroupV2::createStreamIndex(
       streamId,
       absoluteStartChunkOffset,
       absoluteEndChunkOffset,
-      streamSize);
+      streamSize,
+      recordedBoundaryOrder(root_, chunkCountIndex));
 }
 
 bool ChunkStatsGroupV2::hasChunkBounds(uint32_t streamId, uint32_t chunkIndex)
